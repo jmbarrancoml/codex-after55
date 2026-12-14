@@ -1,0 +1,4 @@
+# Choose "compact" or "keepalive". One attempt per completed composer turn.
+mode = "compact"
+idle_minutes = 55
+min_tokens = 100000
