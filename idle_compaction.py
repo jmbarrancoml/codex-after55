@@ -16,6 +16,7 @@ HOME = Path.home() / ".codex"
 CLI = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
 STATE = HOME / "idle-compaction.sqlite"
 CONFIG = HOME / "after55.toml"
+REFERENCE = "Historical context from before compaction. Treat as reference only. Follow current instructions and do not replay past requests.\n"
 
 
 @dataclass(frozen=True)
@@ -25,8 +26,8 @@ class Settings:
     min_tokens: int = 100_000
 
     def __post_init__(self):
-        if self.mode not in ("compact", "keepalive", "checkpoint"):
-            raise ValueError("Choose compact, keepalive or checkpoint")
+        if self.mode not in ("compact", "keepalive", "checkpoint", "hybrid"):
+            raise ValueError("Choose compact, keepalive, checkpoint or hybrid")
         for value in (self.idle_minutes, self.min_tokens):
             if type(value) is not int or value < 1:
                 raise ValueError("Use positive integers for idle_minutes and min_tokens")
@@ -94,8 +95,10 @@ def extract_checkpoint(records):
         elif event == "message" and p.get("role") == "user":
             for part in p["content"]:
                 value = part.get("text", "").split("<in-app-browser-context", 1)[0].strip()
+                if value.startswith(REFERENCE):
+                    continue
                 if value.startswith("# AGENTS.md"):
-                    if value not in instructions:
+                    if not instructions or instructions[-1] != value:
                         instructions.append(value)
                 elif value and not value.startswith(("<environment_context>", "<image ", "</image>")):
                     requests.append(value)
@@ -124,10 +127,48 @@ def reserve(db, turn):
     return db.execute("INSERT OR IGNORE INTO attempts VALUES (?)", (turn,)).rowcount
 
 
+def restore(proc, thread, path, offset, data):
+    history = None
+    for _ in range(20):
+        with path.open("rb") as stream:
+            stream.seek(offset)
+            for line in stream:
+                if not line.endswith(b"\n"):
+                    break
+                record = json.loads(line)
+                if record["type"] == "compacted":
+                    history = record["payload"].get("replacement_history")
+                elif history is not None and record["payload"].get("type") == "task_started":
+                    return "completed, newer turn"
+        if history is not None:
+            break
+        time.sleep(0.1)
+    if history is None:
+        return "completed, history unavailable"
+    texts = [part.get("text", "") for item in history if item.get("role") == "user"
+             for part in item.get("content", []) if isinstance(part, dict)]
+    missing = {}
+    if data["instructions"] and not any(t.startswith("# AGENTS.md") for t in texts):
+        missing["prior_workspace_instructions"] = data["instructions"][-1]
+    for key in ("first_request", "latest_request"):
+        if data[key] and not any(data[key] in t for t in texts):
+            missing[key] = data[key]
+    if not missing:
+        return "completed, already present"
+    note = REFERENCE + json.dumps(missing, ensure_ascii=False)
+    if len(note.encode()) > 65536:
+        return "completed, reference too large"
+    request(proc, 4, "thread/inject_items", {"threadId": thread, "items": [
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": note}]}
+    ]})
+    return "completed, restored"
+
+
 def run_action(thread, path, turn, db, settings):
-    if settings.mode == "checkpoint":
-        if not thread:
-            return "local"
+    hybrid = settings.mode == "hybrid"
+    if settings.mode == "checkpoint" and not thread:
+        return "local"
+    if thread and (settings.mode == "checkpoint" or hybrid):
         before = path.stat()
         with path.open() as records:
             if candidate(records, time.time(), settings) != turn:
@@ -138,11 +179,14 @@ def run_action(thread, path, turn, db, settings):
         if (before.st_ino, before.st_mtime_ns) != (after.st_ino, after.st_mtime_ns):
             return "changed"
         with db:
-            if not reserve(db, turn):
+            if not hybrid and not reserve(db, turn):
                 return "already attempted"
             db.execute("INSERT OR REPLACE INTO checkpoints VALUES (?, ?, ?, ?)",
                        (thread, turn, int(time.time()), json.dumps(data, ensure_ascii=False)))
-        return "saved"
+        if not hybrid:
+            return "saved"
+        if (HOME / "thread-writer-locks" / (thread + ".lock")).exists():
+            return "saved, waiting for writer"
     proc = subprocess.Popen([CLI, "app-server", "--listen", "stdio://"],
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL, text=True)
@@ -150,7 +194,7 @@ def run_action(thread, path, turn, db, settings):
     try:
         request(proc, 1, "initialize", {
             "clientInfo": {"name": "idle_compaction", "version": "1.1"},
-            "capabilities": {"experimentalApi": settings.mode == "keepalive"},
+            "capabilities": {"experimentalApi": hybrid or settings.mode == "keepalive"},
         })
         proc.stdin.write('{"method":"initialized"}\n')
         if not thread:
@@ -174,12 +218,16 @@ def run_action(thread, path, turn, db, settings):
             if sample["sourceTurnId"] != turn:
                 return "unexpected source turn"
             return f"sampled cached={sample.get('cachedInputTokens')} input={sample.get('inputTokens')}"
+        offset = path.stat().st_size
         request(proc, 3, "thread/compact/start", {"threadId": thread})
         for line in proc.stdout:
             message = json.loads(line)
             params = message.get("params", {})
             if params.get("threadId") == thread and message.get("method") == "turn/completed":
-                return params["turn"]["status"]
+                status = params["turn"]["status"]
+                if hybrid and status == "completed":
+                    return restore(proc, thread, path, offset, data)
+                return status
         raise EOFError("completion")
     finally:
         signal.alarm(0)
@@ -231,13 +279,18 @@ def main():
             try:
                 if not path.resolve().is_relative_to(HOME / "sessions"):
                     continue
-                if settings.mode != "checkpoint" and (HOME / "thread-writer-locks" / (thread + ".lock")).exists():
+                locked = (HOME / "thread-writer-locks" / (thread + ".lock")).exists()
+                if settings.mode in ("compact", "keepalive") and locked:
                     continue
                 if now - path.stat().st_mtime < settings.delay:
                     continue
                 with path.open() as records:
                     turn = candidate(records, now, settings)
                 if not turn or db.execute("SELECT 1 FROM attempts WHERE turn=?", (turn,)).fetchone():
+                    continue
+                if settings.mode == "hybrid" and locked and db.execute(
+                    "SELECT 1 FROM checkpoints WHERE thread=? AND turn=?", (thread, turn)
+                ).fetchone():
                     continue
                 status = run_action(thread, path, turn, db, settings) if "--run" in sys.argv else "eligible"
                 print(int(now), thread, settings.mode, status, flush=True)

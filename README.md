@@ -1,6 +1,6 @@
 # codex-after55
 
-Choose context compaction, a single keepalive ping or a local checkpoint for idle Codex chats on macOS. By default, you get compaction after **55 minutes of inactivity** with at least **100,000 input tokens** in the last model request.
+Choose compaction, a single keepalive ping, a local checkpoint or hybrid mode for idle Codex chats on macOS. By default, you get compaction after **55 minutes of inactivity** with at least **100,000 input tokens** in the last model request.
 
 You may wait longer if Desktop holds a writer lock. You may see no compaction at all if you keep a chat open. I chose 55 minutes as a starting point. I haven't verified a cache expiration time or measured savings.
 
@@ -42,6 +42,14 @@ Choose `"compact"` to summarize context, `"checkpoint"` to save a local handoff 
 
 In keepalive mode you pay for a model request under your plan, potentially including the entire uncached context. You have no guarantee of extending cache retention. Check the log for cached and total input token counts when available. If your client lacks sampling support, you get an error and keep your context. You get one attempt per turn across all modes, even if you switch modes.
 
+## Hybrid mode
+
+Set `mode = "hybrid"` to save a local checkpoint before requesting compaction. You get a checkpoint even while Desktop holds the writer lock. You may wait past the idle threshold for compaction. Codex exposes no cache status check here, so you may pay for uncached input.
+
+After successful compaction, you get a historical reference in the same thread through the experimental `thread/inject_items` API. It can appear as a user message. You get the latest recorded AGENTS.md block if the replacement history lacks one, plus the first and latest requests if missing. Review old constraints before acting on them. You may send this text to your provider on the next turn.
+
+Check the log for `restored` or `already present`. If the reference exceeds 64 KiB, the history is unavailable or the API fails, use the local checkpoint below. You keep one snapshot per thread. I verified that a local test endpoint received a reference after a server restart. I simulated the full hybrid sequence in tests.
+
 ## Local checkpoints
 
 Set `mode = "checkpoint"` to save the latest eligible handoff per thread in `~/.codex/idle-compaction.sqlite`. You can keep Desktop open. In this mode you read local session records without calling a model or modifying the source chat. Thanks to [hooosberg](https://github.com/openai/codex/issues/40924#issuecomment-7707439912) for the suggestion.
@@ -78,7 +86,7 @@ Expect a short run every minute. Between runs you may see `state = not running`.
 
 You opt in to your chosen action across local, unarchived threads with source `vscode`, which may include editor chats. On first setup you include threads updated within the configured idle interval and future updates. You can preview eligible IDs with `python3 idle_compaction.py`. A preview initializes the same local tracking database.
 
-In compact and keepalive modes, you authorize a local Codex app-server process to resume each eligible thread and request `thread/compact/start` or `thread/sample` under your account. You may send conversation context to your model provider and consume quota. With compaction you may lose details from active context or invalidate cached input. You keep your existing Codex token limits.
+In compact, hybrid and keepalive modes, you authorize a local Codex app-server process to resume each eligible thread and request `thread/compact/start` or `thread/sample` under your account. You may send conversation context to your model provider and consume quota. With compaction you may lose details from active context or invalidate cached input. You keep your existing Codex token limits.
 
 Check `~/.codex/idle-compaction.sqlite` for turn IDs and the log for timestamps, thread IDs and outcomes. Treat both files as private.
 
