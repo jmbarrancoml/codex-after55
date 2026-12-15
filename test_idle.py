@@ -1,4 +1,6 @@
 import io
+import contextlib
+import tempfile
 from contextlib import closing
 import json
 import sqlite3
@@ -16,6 +18,39 @@ def events(tokens=100000):
 
 class TestIdle(unittest.TestCase):
     settings = idle.Settings()
+
+    @patch("idle_compaction.subprocess.Popen", side_effect=AssertionError)
+    def test_local_checkpoint(self, popen):
+        records = events()
+        records[1:1] = [json.dumps(dict(type="response_item", payload=p)) for p in [
+            dict(type="message", role="user", content=[dict(text="# AGENTS.md instructions"), dict(text="First")]),
+            dict(type="message", role="user", content=[dict(text="Next")]),
+            dict(type="custom_tool_call", name="exec", input="*** Update File: src/a.py\n"),
+            dict(type="function_call", name="update_plan", arguments=json.dumps(dict(plan=[
+                dict(step="edit", status="completed"), dict(step="test", status="pending")])))]]
+        with tempfile.TemporaryDirectory() as tmp, patch.object(idle, "STATE", idle.Path(tmp)/"db"), \
+                patch.object(idle.sys, "argv", ["test", "--checkpoint"]), \
+                patch.object(idle, "load_settings", return_value=idle.Settings("checkpoint")):
+            path = Mock()
+            path.open.side_effect = lambda: io.StringIO("\n".join(records))
+            idle.main()
+            with closing(sqlite3.connect(idle.STATE)) as db:
+                db.execute("CREATE TABLE attempts(turn TEXT PRIMARY KEY)")
+                args = ("t", path, "a", db, idle.load_settings())
+                self.assertEqual(idle.run_action(*args), "saved")
+                self.assertEqual(idle.run_action(*args), "already attempted")
+                records.append(events()[0])
+                self.assertEqual(idle.run_action(*args), "changed")
+            idle.sys.argv.append("t")
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                idle.main()
+            data = json.loads(output.getvalue())
+            self.assertEqual(data["instructions"], ["# AGENTS.md instructions"])
+            self.assertEqual(data["first_request"], "First")
+            self.assertEqual(data["latest_request"], "Next")
+            self.assertEqual(data["patch_paths"], ["src/a.py"])
+            self.assertEqual(data["pending_plan_steps"], ["test"])
+            popen.assert_not_called()
 
     def test_limits(self):
         self.assertEqual(idle.candidate(events(), 3301, self.settings), "a")

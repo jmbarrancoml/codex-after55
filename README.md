@@ -1,6 +1,6 @@
 # codex-after55
 
-Choose between context compaction and a single keepalive ping for idle Codex chats on macOS. By default, you get compaction after **55 minutes of inactivity** with at least **100,000 input tokens** in the last model request.
+Choose context compaction, a single keepalive ping or a local checkpoint for idle Codex chats on macOS. By default, you get compaction after **55 minutes of inactivity** with at least **100,000 input tokens** in the last model request.
 
 You may wait longer if Desktop holds a writer lock. You may see no compaction at all if you keep a chat open. I chose 55 minutes as a starting point. I haven't verified a cache expiration time or measured savings.
 
@@ -15,7 +15,7 @@ Use Python 3.11 or newer from a permanent installation and sign in to Codex in C
 | Session logs | `~/.codex/sessions/` |
 | Writer locks | `~/.codex/thread-writer-locks/` |
 
-I tested the app-server handshake on macOS and simulated both actions in tests. I haven't verified either action on a live thread. OpenAI may change these internal formats. Use the default Codex home.
+I verified four automatic compactions across three live chats and tested checkpoint retrieval against a historical session. I tested keepalive with a simulated response. OpenAI may change these internal formats. Use the default Codex home.
 
 ## Install
 
@@ -38,9 +38,24 @@ idle_minutes = 55
 min_tokens = 100000
 ```
 
-Choose `"compact"` to summarize context or `"keepalive"` to request one short response through the experimental `thread/sample` API. Use positive integers for both thresholds. You can change the file between runs without restarting the agent. Remove the file to restore defaults. Invalid options stop the run.
+Choose `"compact"` to summarize context, `"checkpoint"` to save a local handoff or `"keepalive"` to request one short response through the experimental `thread/sample` API. Use positive integers for both thresholds. You can change the file between runs without restarting the agent. Remove the file to restore defaults. Invalid options stop the run.
 
-In keepalive mode you pay for a model request under your plan, potentially including the entire uncached context. You have no guarantee of extending cache retention. Check the log for cached and total input token counts when available. If your client lacks sampling support, you get an error and keep your context. You get one attempt per turn across both modes, even if you switch modes.
+In keepalive mode you pay for a model request under your plan, potentially including the entire uncached context. You have no guarantee of extending cache retention. Check the log for cached and total input token counts when available. If your client lacks sampling support, you get an error and keep your context. You get one attempt per turn across all modes, even if you switch modes.
+
+## Local checkpoints
+
+Set `mode = "checkpoint"` to save the latest eligible handoff per thread in `~/.codex/idle-compaction.sqlite`. You can keep Desktop open. In this mode you read local session records without calling a model or modifying the source chat. Thanks to [hooosberg](https://github.com/openai/codex/issues/40924#issuecomment-7707439912) for the suggestion.
+
+List saved thread IDs and local save times, then replace `THREAD_ID` with an ID from the list.
+
+```sh
+python3 ~/.codex/idle_compaction.py --checkpoint
+python3 ~/.codex/idle_compaction.py --checkpoint THREAD_ID
+```
+
+Review the JSON and paste the relevant parts into a new chat to continue with less history. You keep the original context until you switch chats. Check for secrets or outdated instructions before sharing. You retain the database after uninstalling.
+
+You get the working directory, recorded AGENTS.md instructions, first and latest requests, last answer, patch paths and unfinished steps from the latest explicit plan. Treat paths as leads because you may see failed patches or miss shell edits. Check the last answer for pending tests if the author skipped the plan.
 
 Check the current settings and connection without sending a ping or compacting a chat.
 
@@ -63,7 +78,7 @@ Expect a short run every minute. Between runs you may see `state = not running`.
 
 You opt in to your chosen action across local, unarchived threads with source `vscode`, which may include editor chats. On first setup you include threads updated within the configured idle interval and future updates. You can preview eligible IDs with `python3 idle_compaction.py`. A preview initializes the same local tracking database.
 
-For each eligible chat, you authorize a local Codex app-server process to resume the thread and request `thread/compact/start` or `thread/sample` under your account. You may send conversation context to your model provider and consume quota. With compaction you may lose details from active context or invalidate cached input. You keep your existing Codex token limits.
+In compact and keepalive modes, you authorize a local Codex app-server process to resume each eligible thread and request `thread/compact/start` or `thread/sample` under your account. You may send conversation context to your model provider and consume quota. With compaction you may lose details from active context or invalidate cached input. You keep your existing Codex token limits.
 
 Check `~/.codex/idle-compaction.sqlite` for turn IDs and the log for timestamps, thread IDs and outcomes. Treat both files as private.
 

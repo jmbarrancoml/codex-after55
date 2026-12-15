@@ -2,6 +2,7 @@ import datetime
 from contextlib import closing
 import json
 import os
+import re
 from pathlib import Path
 import signal
 import sqlite3
@@ -24,8 +25,8 @@ class Settings:
     min_tokens: int = 100_000
 
     def __post_init__(self):
-        if self.mode not in ("compact", "keepalive"):
-            raise ValueError("Choose compact or keepalive")
+        if self.mode not in ("compact", "keepalive", "checkpoint"):
+            raise ValueError("Choose compact, keepalive or checkpoint")
         for value in (self.idle_minutes, self.min_tokens):
             if type(value) is not int or value < 1:
                 raise ValueError("Use positive integers for idle_minutes and min_tokens")
@@ -81,7 +82,67 @@ def request(proc, number, method, params):
     raise EOFError(method)
 
 
+def extract_checkpoint(records):
+    instructions, requests, files, pending = [], [], {}, []
+    answer = cwd = ""
+    for line in records:
+        record = json.loads(line)
+        p = record["payload"]
+        event = p.get("type")
+        if record["type"] == "turn_context":
+            cwd = p.get("cwd", cwd)
+        elif event == "message" and p.get("role") == "user":
+            for part in p["content"]:
+                value = part.get("text", "").split("<in-app-browser-context", 1)[0].strip()
+                if value.startswith("# AGENTS.md"):
+                    if value not in instructions:
+                        instructions.append(value)
+                elif value and not value.startswith(("<environment_context>", "<image ", "</image>")):
+                    requests.append(value)
+        elif event == "task_complete":
+            answer = p.get("last_agent_message") or answer
+        elif event in ("custom_tool_call", "function_call"):
+            raw = p.get("input") or p.get("arguments") or ""
+            if p.get("name") == "update_plan":
+                try:
+                    plan = json.loads(raw)["plan"]
+                    pending = [item["step"] for item in plan if item["status"] != "completed"]
+                except (KeyError, TypeError, ValueError):
+                    pass
+            elif p.get("name") in ("apply_patch", "exec"):
+                for name in re.findall(r"^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$",
+                                       raw.replace(r"\n", "\n"), re.M):
+                    files[name.strip()] = None
+        elif event == "patch_apply_end" and p.get("success"):
+            files.update(dict.fromkeys(p.get("changes", {})))
+    return dict(cwd=cwd, instructions=instructions, first_request=next(iter(requests), ""),
+                latest_request=requests[-1] if len(requests) > 1 else "",
+                patch_paths=list(files), pending_plan_steps=pending, last_answer=answer)
+
+
+def reserve(db, turn):
+    return db.execute("INSERT OR IGNORE INTO attempts VALUES (?)", (turn,)).rowcount
+
+
 def run_action(thread, path, turn, db, settings):
+    if settings.mode == "checkpoint":
+        if not thread:
+            return "local"
+        before = path.stat()
+        with path.open() as records:
+            if candidate(records, time.time(), settings) != turn:
+                return "changed"
+            records.seek(0)
+            data = extract_checkpoint(records)
+        after = path.stat()
+        if (before.st_ino, before.st_mtime_ns) != (after.st_ino, after.st_mtime_ns):
+            return "changed"
+        with db:
+            if not reserve(db, turn):
+                return "already attempted"
+            db.execute("INSERT OR REPLACE INTO checkpoints VALUES (?, ?, ?, ?)",
+                       (thread, turn, int(time.time()), json.dumps(data, ensure_ascii=False)))
+        return "saved"
     proc = subprocess.Popen([CLI, "app-server", "--listen", "stdio://"],
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL, text=True)
@@ -102,7 +163,7 @@ def run_action(thread, path, turn, db, settings):
             if candidate(records, time.time(), settings) != turn:
                 return "changed"
         with db:
-            if not db.execute("INSERT OR IGNORE INTO attempts VALUES (?)", (turn,)).rowcount:
+            if not reserve(db, turn):
                 return "already attempted"
         if settings.mode == "keepalive":
             sample = request(proc, 3, "thread/sample", {
@@ -135,6 +196,18 @@ def timeout(*args):
     raise TimeoutError()
 
 
+def show_checkpoint(db, args):
+    if not args:
+        for row in db.execute("SELECT thread, datetime(saved,'unixepoch','localtime') FROM checkpoints ORDER BY saved DESC"):
+            print(*row)
+        return
+    row = db.execute("SELECT turn, saved, data FROM checkpoints WHERE thread=?", (args[0],)).fetchone()
+    if not row:
+        sys.exit("No checkpoint for this thread")
+    print(json.dumps(dict(thread=args[0], turn=row[0], saved=row[1], **json.loads(row[2])),
+                     indent=2, ensure_ascii=False))
+
+
 def main():
     signal.signal(signal.SIGALRM, timeout)
     settings = load_settings()
@@ -143,6 +216,9 @@ def main():
         return
     now = time.time()
     with closing(sqlite3.connect(STATE)) as db, db:
+        db.execute("CREATE TABLE IF NOT EXISTS checkpoints(thread TEXT PRIMARY KEY, turn TEXT, saved INTEGER, data TEXT)")
+        if sys.argv[1:2] == ["--checkpoint"]:
+            return show_checkpoint(db, sys.argv[2:])
         db.execute("CREATE TABLE IF NOT EXISTS attempts(turn TEXT PRIMARY KEY)")
         db.execute("CREATE TABLE IF NOT EXISTS settings(since REAL)")
         if not db.execute("SELECT 1 FROM settings").fetchone():
@@ -155,7 +231,7 @@ def main():
             try:
                 if not path.resolve().is_relative_to(HOME / "sessions"):
                     continue
-                if (HOME / "thread-writer-locks" / (thread + ".lock")).exists():
+                if settings.mode != "checkpoint" and (HOME / "thread-writer-locks" / (thread + ".lock")).exists():
                     continue
                 if now - path.stat().st_mtime < settings.delay:
                     continue
